@@ -1,0 +1,64 @@
+#!/bin/sh /etc/rc.common
+
+# Copyright 2020 Google LLC.
+# SPDX-License-Identifier: Apache-2.0
+
+USE_PROCD=1
+START=80
+
+PROG="/usr/sbin/tailscaled"
+DEFAULT_NO_PROXY="127.0.0.1,localhost,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10"
+
+start_service() {
+	local state_file
+	local port
+	local std_err std_out
+	local fw_mode
+	local proxy no_proxy
+
+	[ -x "$PROG" ] || return 0
+
+	config_load tailscale
+	config_get_bool std_out "settings" log_stdout 1
+	config_get_bool std_err "settings" log_stderr 1
+	config_get port "settings" port 41641
+	config_get state_file "settings" state_file /etc/tailscale/tailscaled.state
+	config_get fw_mode "settings" fw_mode nftables
+	config_get proxy "settings" proxy ""
+	config_get no_proxy "settings" no_proxy "$DEFAULT_NO_PROXY"
+	[ -n "$no_proxy" ] || no_proxy="$DEFAULT_NO_PROXY"
+
+	mkdir -p "$(dirname "$state_file")"
+	"$PROG" --cleanup
+
+	procd_open_instance
+	procd_set_param command "$PROG"
+	procd_append_param command --port "$port"
+	procd_append_param command --state "$state_file"
+
+	procd_set_param env "TS_DEBUG_FIREWALL_MODE=$fw_mode"
+	if [ -n "$proxy" ]; then
+		procd_append_param env \
+			"HTTP_PROXY=$proxy" \
+			"HTTPS_PROXY=$proxy" \
+			"ALL_PROXY=$proxy" \
+			"http_proxy=$proxy" \
+			"https_proxy=$proxy" \
+			"all_proxy=$proxy" \
+			"NO_PROXY=$no_proxy" \
+			"no_proxy=$no_proxy"
+	fi
+
+	procd_set_param respawn
+	procd_set_param stdout "$std_out"
+	procd_set_param stderr "$std_err"
+	procd_close_instance
+}
+
+stop_service() {
+	[ -x "$PROG" ] && "$PROG" --cleanup
+}
+
+service_triggers() {
+	procd_add_reload_trigger "tailscale"
+}
