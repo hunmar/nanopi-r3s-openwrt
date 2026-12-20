@@ -1,0 +1,8 @@
+# Tasks: NanoPi R3S OpenWrt Firmware Pipeline & LuCI Updater
+
+- [ ] 1.1 Implement minimal build configuration, upstream `25.12.x` version resolver, and zero-secret scanner (`config/build.env`, `config/packages.txt`, `config/feeds.json`, `scripts/resolve_upstream.py`, `scripts/check_secrets.py`, `tests/test_upstream_and_secrets.py`) [deps: none]
+- [ ] 1.2 Implement OpenWrt `25.12.x` ImageBuilder build pipeline (`1024 MiB` ext4 rootfs, pure OpenWrt + Nikki + Argon) and manifest generator (`scripts/build_image.sh`, `scripts/generate_manifest.py`, `tests/test_build_scripts.py`) [deps: 1.1]
+- [ ] 1.3 Author minimal zero-secret router overlay (`files/` with `sysupgrade.conf`, `tailscale-proxy`, proxy-aware `tailscale` init, `99-tailscale-exit-node.conf`, `gh_sysupgrade` UCI config — zero legacy cruft), `docs/migration-24.10-to-25.12.md`, and `tests/test_overlay.py` [deps: none]
+- [ ] 1.4 Implement native LuCI one-click updater (`System → GitHub Sysupgrade`), `rpcd` ubus backend, ACL, menu, and unit/integration tests (`files/usr/libexec/rpcd/gh_sysupgrade`, `files/usr/share/rpcd/acl.d/luci-app-gh-sysupgrade.json`, `files/usr/share/luci/menu.d/luci-app-gh-sysupgrade.json`, `files/www/luci-static/resources/view/system/gh-sysupgrade.js`, `tests/test_gh_sysupgrade.py`) [deps: none]
+- [ ] 1.5 Author GitHub Actions CI (`ci.yml`), scheduled + manual firmware build & GitHub Release workflow (`build-release.yml`) with major-branch notification guard, and `README.md` [deps: 1.1, 1.2]
+- [ ] 1.6 Integrate all verified branches onto `main`, run full test suite, create public GitHub repo `hunmar/nanopi-r3s-openwrt`, run live GitHub Actions build for OpenWrt `25.12.6`, and verify published GitHub Release + `release-manifest.json` artifacts [deps: 1.2, 1.3, 1.4, 1.5]
