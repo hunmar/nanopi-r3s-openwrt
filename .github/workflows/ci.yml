@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  validate:
+    name: Lint, Secret Scan & Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install CI dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            jq \
+            python3 \
+            python3-pytest \
+            python3-yaml
+
+      - name: Run zero-secret repository scan
+        run: |
+          set -euo pipefail
+          python3 scripts/check_secrets.py
+
+      - name: Validate shell scripts (bash -n & sh -n)
+        run: |
+          set -euo pipefail
+          bash -n scripts/build_image.sh
+
+          if [[ ! -d files ]]; then
+            echo "::error::Expected files/ directory to exist for POSIX sh syntax checks"
+            exit 1
+          fi
+
+          checked=0
+          while IFS= read -r -d '' script_path; do
+            first_line="$(head -n 1 "${script_path}" || true)"
+            if [[ "${script_path}" == *.sh || "${first_line}" =~ ^#!.*(/sh|[[:space:]]sh)([[:space:]]|$) ]]; then
+              echo "Checking POSIX sh syntax: ${script_path}"
+              sh -n "${script_path}"
+              checked=$((checked + 1))
+            fi
+          done < <(find files -type f -print0 | sort -z)
+
+          if [[ "${checked}" -eq 0 ]]; then
+            echo "::error::Expected at least one POSIX shell script under files/"
+            exit 1
+          fi
+          echo "Verified ${checked} POSIX shell script(s) under files/."
+
+      - name: Validate LuCI JavaScript syntax
+        run: |
+          set -euo pipefail
+          node --check files/www/luci-static/resources/view/system/gh-sysupgrade.js
+
+      - name: Validate JSON and workflow YAML files
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob
+          import json
+          from pathlib import Path
+          import yaml
+
+          config_json = sorted(Path(p) for p in glob.glob("config/*.json"))
+          share_json = sorted(Path(p) for p in glob.glob("files/usr/share/**/*.json", recursive=True))
+          if not config_json:
+              raise SystemExit("No JSON files found matching config/*.json")
+          if not share_json:
+              raise SystemExit("No JSON files found matching files/usr/share/**/*.json")
+
+          for path in config_json + share_json:
+              json.loads(path.read_text(encoding="utf-8"))
+              print(f"JSON OK: {path}")
+
+          workflow_yaml = sorted(Path(p) for p in glob.glob(".github/workflows/*.yml"))
+          if not workflow_yaml:
+              raise SystemExit("No workflow YAML files found matching .github/workflows/*.yml")
+
+          for path in workflow_yaml:
+              parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
+              if not isinstance(parsed, dict):
+                  raise SystemExit(f"Workflow YAML did not parse to a mapping: {path}")
+              print(f"YAML OK: {path}")
+          PY
+
+      - name: Run Python unit test suite
+        run: |
+          set -euo pipefail
+          python3 -m pytest -v

@@ -1,0 +1,305 @@
+name: Build and Release Firmware
+
+on:
+  schedule:
+    - cron: '0 3 * * 0'
+  workflow_dispatch:
+    inputs:
+      openwrt_version:
+        description: 'Optional OpenWrt 25.12.x version override (leave empty to auto-resolve latest 25.12.x)'
+        required: false
+        type: string
+        default: ''
+      publish_release:
+        description: 'Publish firmware artifacts to a GitHub Release'
+        required: false
+        type: boolean
+        default: true
+  push:
+    tags:
+      - 'r3s-*'
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: build-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build NanoPi R3S OpenWrt 25.12.x Firmware
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ImageBuilder and test prerequisites
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            curl \
+            file \
+            gawk \
+            git \
+            jq \
+            libncurses-dev \
+            libssl-dev \
+            python3 \
+            python3-pytest \
+            python3-yaml \
+            rsync \
+            unzip \
+            zlib1g-dev \
+            zstd
+
+      - name: Run unit tests and zero-secret scan
+        run: |
+          set -euo pipefail
+          python3 scripts/check_secrets.py
+          python3 -m pytest -v
+
+      - name: Resolve upstream OpenWrt 25.12.x release
+        id: resolve
+        env:
+          INPUT_OPENWRT_VERSION: ${{ inputs.openwrt_version }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source config/build.env
+
+          RESOLVED_JSON="$(python3 scripts/resolve_upstream.py)"
+          printf '%s\n' "${RESOLVED_JSON}"
+
+          RESOLVED_VERSION="$(printf '%s' "${RESOLVED_JSON}" | jq -r '.openwrt_version')"
+          MAJOR_UPDATE_AVAILABLE="$(printf '%s' "${RESOLVED_JSON}" | jq -r '.major_update_available')"
+          NEWER_MAJOR_VERSION="$(printf '%s' "${RESOLVED_JSON}" | jq -r '.newer_major_version // ""')"
+
+          SERIES_REGEX="^${OPENWRT_SERIES//./\\.}\\.[0-9]+$"
+          SELECTED_VERSION="${RESOLVED_VERSION}"
+
+          TRIMMED_INPUT="${INPUT_OPENWRT_VERSION:-}"
+          TRIMMED_INPUT="${TRIMMED_INPUT#"${TRIMMED_INPUT%%[![:space:]]*}"}"
+          TRIMMED_INPUT="${TRIMMED_INPUT%"${TRIMMED_INPUT##*[![:space:]]}"}"
+
+          if [[ -n "${TRIMMED_INPUT}" ]]; then
+            if [[ ! "${TRIMMED_INPUT}" =~ ${SERIES_REGEX} ]]; then
+              echo "::error::Requested openwrt_version '${TRIMMED_INPUT}' is outside pinned series '${OPENWRT_SERIES}.x'."
+              exit 1
+            fi
+            SELECTED_VERSION="${TRIMMED_INPUT}"
+          elif [[ "${EVENT_NAME}" == "push" && "${REF_TYPE}" == "tag" ]]; then
+            ANY_VER_TAG_REGEX="^r3s-([0-9]+\\.[0-9]+\\.[0-9]+)(-|$)"
+            if [[ "${REF_NAME}" =~ ${ANY_VER_TAG_REGEX} ]]; then
+              TAG_VERSION="${BASH_REMATCH[1]}"
+              if [[ ! "${TAG_VERSION}" =~ ${SERIES_REGEX} ]]; then
+                echo "::error::Tag '${REF_NAME}' specifies OpenWrt '${TAG_VERSION}', which is outside pinned series '${OPENWRT_SERIES}.x'."
+                exit 1
+              fi
+              SELECTED_VERSION="${TAG_VERSION}"
+            fi
+          fi
+
+          {
+            echo "openwrt_series=${OPENWRT_SERIES}"
+            echo "openwrt_version=${SELECTED_VERSION}"
+            echo "major_update_available=${MAJOR_UPDATE_AVAILABLE}"
+            echo "newer_major_version=${NEWER_MAJOR_VERSION}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Notify newer major OpenWrt series (deduplicated issue)
+        id: major_guard
+        if: steps.resolve.outputs.major_update_available == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OPENWRT_SERIES: ${{ steps.resolve.outputs.openwrt_series }}
+          OPENWRT_VERSION: ${{ steps.resolve.outputs.openwrt_version }}
+          NEWER_MAJOR_VERSION: ${{ steps.resolve.outputs.newer_major_version }}
+          REPO_SLUG: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          SERVER_URL: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+          MARKER="<!-- openwrt-major-series-guard -->"
+          TITLE="OpenWrt newer major series available: ${NEWER_MAJOR_VERSION} (pinned on ${OPENWRT_SERIES}.x)"
+          RUN_URL="${SERVER_URL}/${REPO_SLUG}/actions/runs/${RUN_ID}"
+
+          echo "::notice::Newer OpenWrt major series detected (${NEWER_MAJOR_VERSION}); continuing build on pinned ${OPENWRT_SERIES}.x (${OPENWRT_VERSION})."
+
+          BODY="$(cat <<EOF
+          ${MARKER}
+          ## Newer OpenWrt Major Series Detected
+
+          Upstream \`downloads.openwrt.org/.versions.json\` advertises OpenWrt **${NEWER_MAJOR_VERSION}**, which is newer than the pinned **${OPENWRT_SERIES}.x** series.
+
+          - **Pinned series:** \`${OPENWRT_SERIES}.x\` (continuing builds on \`${OPENWRT_VERSION}\`)
+          - **Latest detected major release:** \`${NEWER_MAJOR_VERSION}\`
+          - **Workflow run:** ${RUN_URL}
+
+          Per the major-branch guard policy, automated builds remain pinned to \`${OPENWRT_SERIES}.x\` and never auto-jump across major OpenWrt series. Review upstream feed compatibility (Nikki and \`luci-theme-argon\`), update \`config/build.env\` and \`config/feeds.json\` when ready, and close this issue after migrating.
+          EOF
+          )"
+
+          EXISTING_NUMBER="$(
+            gh issue list \
+              --repo "${REPO_SLUG}" \
+              --state open \
+              --limit 100 \
+              --json number,title,body \
+            | jq -r --arg marker "${MARKER}" '
+                [.[] | select((.body // "") | contains($marker))][0].number // ""
+              '
+          )"
+
+          if [[ -n "${EXISTING_NUMBER}" ]]; then
+            echo "Updating existing major-series tracking issue #${EXISTING_NUMBER}"
+            gh issue edit "${EXISTING_NUMBER}" \
+              --repo "${REPO_SLUG}" \
+              --title "${TITLE}" \
+              --body "${BODY}"
+          else
+            echo "Opening deduplicated major-series tracking issue"
+            gh issue create \
+              --repo "${REPO_SLUG}" \
+              --title "${TITLE}" \
+              --body "${BODY}"
+          fi
+
+      - name: Compute FIRMWARE_TAG with collision handling
+        id: tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OPENWRT_VERSION: ${{ steps.resolve.outputs.openwrt_version }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          BUILD_SHA="$(git rev-parse --short=12 HEAD)"
+
+          if [[ "${EVENT_NAME}" == "push" && "${REF_TYPE}" == "tag" ]]; then
+            FIRMWARE_TAG="${REF_NAME}"
+          else
+            DATE_STAMP="$(date -u +%Y%m%d)"
+            BASE_TAG="r3s-${OPENWRT_VERSION}-${DATE_STAMP}"
+            CANDIDATE="${BASE_TAG}"
+            SUFFIX=2
+
+            while git ls-remote --exit-code --tags origin "refs/tags/${CANDIDATE}" >/dev/null 2>&1 \
+              || gh release view "${CANDIDATE}" --repo "${REPO_SLUG}" >/dev/null 2>&1; do
+              CANDIDATE="${BASE_TAG}-${SUFFIX}"
+              SUFFIX=$((SUFFIX + 1))
+            done
+            FIRMWARE_TAG="${CANDIDATE}"
+          fi
+
+          echo "Computed FIRMWARE_TAG=${FIRMWARE_TAG}"
+          {
+            echo "firmware_tag=${FIRMWARE_TAG}"
+            echo "build_date=${BUILD_DATE}"
+            echo "build_sha=${BUILD_SHA}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Build NanoPi R3S OpenWrt firmware image
+        env:
+          OPENWRT_VERSION: ${{ steps.resolve.outputs.openwrt_version }}
+          FIRMWARE_TAG: ${{ steps.tag.outputs.firmware_tag }}
+          BUILD_DATE: ${{ steps.tag.outputs.build_date }}
+          BUILD_SHA: ${{ steps.tag.outputs.build_sha }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source config/build.env
+
+          NOTES_FILE="${RUNNER_TEMP:-/tmp}/release-notes.md"
+          cat > "${NOTES_FILE}" <<EOF
+          Automated OpenWrt **${OPENWRT_VERSION}** firmware build for **FriendlyElec NanoPi R3S** (\`${PROFILE}\`, \`${ROOTFS_TYPE}\`, \`${ROOTFS_PARTSIZE_MB} MiB\` rootfs).
+
+          - **Firmware tag:** \`${FIRMWARE_TAG}\`
+          - **OpenWrt version:** \`${OPENWRT_VERSION}\` (pinned series \`${OPENWRT_SERIES}.x\`)
+          - **Build date (UTC):** \`${BUILD_DATE}\`
+          - **Source commit:** \`${BUILD_SHA}\`
+          - **Repository:** \`${REPO_SLUG}\`
+
+          Includes official OpenWrt \`${OPENWRT_VERSION}\` packages (\`dnsmasq-full\`, \`tailscale\`, \`luci\`, \`luci-app-upnp\`), signed \`nikki\` / \`luci-app-nikki\` (\`openwrt-25.12\`), official \`luci-theme-argon\`, and the native \`System → GitHub Sysupgrade\` updater.
+          EOF
+
+          ./scripts/build_image.sh \
+            --openwrt-version "${OPENWRT_VERSION}" \
+            --tag "${FIRMWARE_TAG}" \
+            --build-date "${BUILD_DATE}" \
+            --build-sha "${BUILD_SHA}" \
+            --release-notes-file "${NOTES_FILE}" \
+            --out-dir dist
+
+          mapfile -t IMAGES < <(find dist -maxdepth 1 -type f -name '*-ext4-sysupgrade.img.gz' | sort)
+          if [[ "${#IMAGES[@]}" -ne 1 ]]; then
+            echo "::error::Expected exactly 1 *-ext4-sysupgrade.img.gz artifact in dist/, found ${#IMAGES[@]}"
+            exit 1
+          fi
+          test -s dist/sha256sums.txt
+          test -s dist/packages-manifest.txt
+          test -s dist/release-manifest.json
+
+          python3 scripts/generate_manifest.py --validate-manifest dist/release-manifest.json
+          (cd dist && sha256sum -c sha256sums.txt)
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nanopi-r3s-${{ steps.tag.outputs.firmware_tag }}
+          if-no-files-found: error
+          retention-days: 30
+          path: |
+            dist/*-ext4-sysupgrade.img.gz
+            dist/sha256sums.txt
+            dist/packages-manifest.txt
+            dist/release-manifest.json
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'schedule' || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FIRMWARE_TAG: ${{ steps.tag.outputs.firmware_tag }}
+          OPENWRT_VERSION: ${{ steps.resolve.outputs.openwrt_version }}
+          REPO_SLUG: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          mapfile -t IMAGES < <(find dist -maxdepth 1 -type f -name '*-ext4-sysupgrade.img.gz' | sort)
+          if [[ "${#IMAGES[@]}" -ne 1 ]]; then
+            echo "::error::Expected exactly 1 *-ext4-sysupgrade.img.gz image in dist/, found ${#IMAGES[@]}"
+            exit 1
+          fi
+          IMAGE_PATH="${IMAGES[0]}"
+          NOTES_FILE="${RUNNER_TEMP:-/tmp}/release-notes.md"
+
+          declare -a RELEASE_ARGS=(
+            "${FIRMWARE_TAG}"
+            --repo "${REPO_SLUG}"
+            --title "NanoPi R3S OpenWrt ${OPENWRT_VERSION} (${FIRMWARE_TAG})"
+            --notes-file "${NOTES_FILE}"
+          )
+          if [[ "${REF_TYPE}" != "tag" ]]; then
+            RELEASE_ARGS+=(--target "${COMMIT_SHA}")
+          fi
+
+          gh release create "${RELEASE_ARGS[@]}" \
+            "${IMAGE_PATH}" \
+            dist/sha256sums.txt \
+            dist/packages-manifest.txt \
+            dist/release-manifest.json
