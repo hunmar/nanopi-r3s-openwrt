@@ -40,13 +40,15 @@ curl -sS --max-time 3 https://[2001:4860:4860::8888]/dns-query
 curl -sS --max-time 3 https://[2620:fe::fe]:853/
 ```
 
-## Enabling Full `dns_ipv6` (`AAAA` / `fake-ip6`) Later
+## Enabling Full `dns_ipv6` (`AAAA` / `fake-ip6`)
 
 Once every active node in the primary `PROXY` group passes IPv6 egress:
 
 1. Add `fake-ip-range6: fdfe:dcba:9876::/64` in `/etc/nikki/mixin.yaml` (validated with `mihomo -t`).
-2. Set `uci set nikki.mixin.dns_ipv6='1' && uci commit nikki && /etc/init.d/nikki restart`.
-3. Re-verify `AAAA` records for proxied domains return `fdfe:dcba:9876::` and local overrides return no public `AAAA` record.
+2. Set `uci set nikki.mixin.dns_ipv6='1' && uci set nikki.mixin.fake_ip6_range='fdfe:dcba:9876::/64' && uci commit nikki && /etc/init.d/nikki restart`.
+3. Re-verify `AAAA` records for proxied domains return `fdfe:dcba:9876::`, direct dual-stack sites return real IPv6, and local overrides return no public `AAAA` record.
+
+> **Status:** Active (`dns_ipv6='1'`, `fake-ip-range6: fdfe:dcba:9876::/64`) after all upstream `PROXY` exit nodes passed live IPv6 egress probes.
 
 ## Rollback
 
