@@ -1,0 +1,3 @@
+config gh_sysupgrade 'main'
+	option repo 'hunmar/nanopi-r3s-openwrt'
+	option keep_settings '1'
