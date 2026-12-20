@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -684,6 +685,8 @@ def test_download_accepts_objects_githubusercontent_and_cached_manifest(sandbox:
         "https://github.com/hunmar/nanopi-r3s-openwrt/releases/download/v1/../../evil",
         "https://github.com/hunmar/nanopi-r3s-openwrt/releases/download.evil.com/img.gz",
         "https://objects.githubusercontent.com.evil.com/img.gz",
+        r"https://github.com/hunmar/nanopi-r3s-openwrt/releases/download/v1/img\evil.gz",
+        r"https://objects.githubusercontent.com/path\evil/img.gz",
     ],
 )
 def test_download_rejects_disallowed_urls(sandbox: Sandbox, bad_url: str) -> None:
@@ -980,6 +983,252 @@ def test_check_handles_manifest_download_failure(sandbox: Sandbox) -> None:
     assert data["ok"] is False
     assert data["compatible"] is False
     assert "release-manifest.json" in data["error"]
+
+
+def test_busybox_toolchain_end_to_end_check_download_flash(tmp_path: Path) -> None:
+    """Regression test: run full status/check/download/flash under BusyBox sh/awk/sed/wc/head/sha256sum."""
+    import base64
+
+    busybox = shutil.which("busybox")
+    if busybox is None:
+        pytest.skip("busybox not installed on test host")
+        return
+
+    sb = Sandbox(tmp_path)
+    bb_dir = tmp_path / "busybox-bin"
+    bb_dir.mkdir()
+    for applet in ("sh", "awk", "sed", "wc", "head", "sha256sum"):
+        (bb_dir / applet).symlink_to(busybox)
+
+    def run_busybox(
+        *args: str, stdin_obj: dict[str, Any] | None = None
+    ) -> tuple[int, Any, str]:
+        env = os.environ.copy()
+        env["PATH"] = f"{sb.bin}:{bb_dir}:{env.get('PATH', '/usr/bin:/bin')}"
+        env["GH_SYSUPGRADE_ROOT"] = str(sb.root)
+        env["GH_SYSUPGRADE_TMP"] = str(sb.tmp)
+        env["GH_SYSUPGRADE_API_BASE"] = "https://api.github.com"
+        env["STUB_CURL_CONFIG"] = str(sb.curl_cfg)
+        env["STUB_CURL_LOG"] = str(sb.curl_log)
+        env["STUB_SYSUPGRADE_LOG"] = str(sb.sysupgrade_log)
+        env.update(sb.extra_env)
+
+        stdin_data = json.dumps(stdin_obj) if stdin_obj is not None else ""
+        proc = subprocess.run(
+            [str(bb_dir / "sh"), str(RPCD_SCRIPT), *args],
+            input=stdin_data,
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=15,
+        )
+        return proc.returncode, json.loads(proc.stdout), proc.stderr
+
+    payload = b"busybox-verified-sysupgrade-image" * 128
+    digest = hashlib.sha256(payload).hexdigest()
+    _, img_url = _configure_release_routes(
+        sb,
+        tag="r3s-25.12.6-20261220",
+        image_sha256=digest,
+        image_size=len(payload),
+    )
+    routes = json.loads(sb.curl_cfg.read_text(encoding="utf-8"))
+    routes[img_url] = {"body_b64": base64.b64encode(payload).decode("ascii")}
+    sb.set_curl_routes(routes)
+    sb.extra_env["STUB_DF_AVAIL_KB"] = "524288"
+
+    # 1. status under BusyBox
+    rc, st0, err = run_busybox("call", "status")
+    assert rc == 0, err
+    assert st0["ok"] is True
+    assert st0["board_name"] == "friendlyarm,nanopi-r3s"
+    assert st0["rootfs_type"] == "ext4"
+
+    # 2. check under BusyBox must accept valid GitHub release URLs
+    rc, chk, err = run_busybox("call", "check")
+    assert rc == 0, err
+    assert chk["ok"] is True, f"BusyBox check failed: {chk}"
+    assert chk["compatible"] is True
+    assert chk["update_available"] is True
+    assert chk["image_url"] == img_url
+
+    # 3. download must reject backslash and path traversal URLs under BusyBox awk
+    for bad_url in (
+        r"https://github.com/hunmar/nanopi-r3s-openwrt/releases/download/r3s-25.12.6/img\evil.gz",
+        "https://github.com/hunmar/nanopi-r3s-openwrt/releases/download/r3s-25.12.6/../../evil.gz",
+    ):
+        rc, bad_dl, err = run_busybox(
+            "call",
+            "download",
+            stdin_obj={"url": bad_url, "sha256": digest, "size": len(payload)},
+        )
+        assert rc == 0, err
+        assert bad_dl["ok"] is False, f"Expected rejection for {bad_url}"
+
+    # 4. download happy path under BusyBox
+    rc, dl, err = run_busybox(
+        "call",
+        "download",
+        stdin_obj={"url": chk["image_url"], "sha256": chk["image_sha256"], "size": chk["image_size"]},
+    )
+    assert rc == 0, err
+    assert dl["ok"] is True, f"BusyBox download failed: {dl}"
+    assert dl["verified"] is True
+    assert dl["sha256"] == digest
+
+    # 5. status reports staged image under BusyBox
+    rc, st1, err = run_busybox("call", "status")
+    assert rc == 0, err
+    assert st1["staged"] is True
+    assert st1["staged_sha256"] == digest
+
+    # 6. flash under BusyBox
+    rc, fl, err = run_busybox("call", "flash", stdin_obj={"keep_settings": True})
+    assert rc == 0, err
+    assert fl["ok"] is True
+    assert fl["started"] is True
+    assert fl["keep_settings"] is True
+
+    calls = _wait_for_sysupgrade_calls(sb.sysupgrade_log, 2)
+    assert calls[0]["args"] == ["-T", str(sb.tmp / "gh-sysupgrade.img.gz")]
+    assert calls[1]["args"] == [str(sb.tmp / "gh-sysupgrade.img.gz")]
+
+
+def test_luci_js_view_distinguishes_check_failure_from_incompatibility() -> None:
+    """Regression test: network/API check errors must render 'Check failed' / 'Error: ', not 'Incompatible'."""
+    harness = textwrap.dedent(
+        """\
+        const fs = require('fs');
+        const src = fs.readFileSync(process.argv[1], 'utf8')
+            .replace(/^'require [^']+';\\s*$/gm, '');
+
+        String.prototype.format = function(...args) {
+            let i = 0;
+            return this.replace(/%s/g, () => String(args[i++] ?? ''));
+        };
+
+        function E(tag, attrs, children) {
+            return { tag, attrs: attrs || {}, children: Array.isArray(children) ? children : (children != null ? [children] : []) };
+        }
+        function _(s) { return s; }
+        function textOf(node) {
+            if (node == null) return '';
+            if (typeof node === 'string' || typeof node === 'number') return String(node);
+            return (node.children || []).map(textOf).join('');
+        }
+        function findButtons(node, out = []) {
+            if (!node || typeof node !== 'object') return out;
+            if (node.tag === 'button') out.push(node);
+            for (const c of (node.children || [])) findButtons(c, out);
+            return out;
+        }
+
+        const view = { extend: (obj) => obj };
+        const rpc = { declare: (spec) => () => Promise.resolve(spec) };
+        const ui = { createHandlerFn: () => () => {}, showModal: () => {}, hideModal: () => {}, addNotification: () => {} };
+        const dom = { content: () => {} };
+
+        const fn = new Function('view', 'rpc', 'ui', 'dom', 'E', '_', src);
+        const inst = fn(view, rpc, ui, dom, E, _);
+
+        const netErr = {
+            ok: false,
+            compatible: false,
+            update_available: false,
+            error: 'Failed to fetch latest release from GitHub API (https://api.github.com/repos/hunmar/nanopi-r3s-openwrt/releases/latest)'
+        };
+        const compatErr = {
+            ok: false,
+            compatible: false,
+            update_available: false,
+            latest_tag: 'r5s-25.12.6',
+            image_name: 'openwrt-r5s.img.gz',
+            image_url: 'https://github.com/hunmar/nanopi-r3s-openwrt/releases/download/r5s-25.12.6/openwrt-r5s.img.gz',
+            image_sha256: 'a'.repeat(64),
+            image_size: 35000000,
+            manifest_board_name: 'friendlyarm,nanopi-r5s',
+            manifest_rootfs_type: 'ext4',
+            error: "Incompatible board: manifest is for 'friendlyarm,nanopi-r5s', router is 'friendlyarm,nanopi-r3s'"
+        };
+        const urlCompatErr = {
+            ok: false,
+            compatible: false,
+            update_available: false,
+            latest_tag: 'r3s-25.12.6',
+            image_name: 'openwrt-r3s.img.gz',
+            image_url: 'https://evil.example.com/firmware.img.gz',
+            image_sha256: 'a'.repeat(64),
+            image_size: 35000000,
+            manifest_board_name: 'friendlyarm,nanopi-r3s',
+            manifest_rootfs_type: 'ext4',
+            error: 'Image URL is not from an allowlisted GitHub host'
+        };
+        const updateOk = {
+            ok: true,
+            compatible: true,
+            update_available: true,
+            latest_tag: 'r3s-25.12.6',
+            image_name: 'openwrt-r3s.img.gz',
+            image_url: 'https://github.com/hunmar/nanopi-r3s-openwrt/releases/download/r3s-25.12.6/openwrt-r3s.img.gz',
+            image_sha256: 'a'.repeat(64),
+            image_size: 35000000,
+            manifest_board_name: 'friendlyarm,nanopi-r3s',
+            manifest_rootfs_type: 'ext4',
+            error: ''
+        };
+        const upToDateOk = Object.assign({}, updateOk, { update_available: false });
+
+        function flashDisabled(checkObj) {
+            const btns = findButtons(inst.renderActionsSection(checkObj));
+            const flashBtn = btns.find((b) => textOf(b).includes('Flash'));
+            return Boolean(flashBtn && flashBtn.attrs && flashBtn.attrs.disabled);
+        }
+
+        const out = {
+            netBadge: textOf(inst.renderStatusBadge(netErr)),
+            netSection: textOf(inst.renderLatestSection(netErr)),
+            netFlashDisabled: flashDisabled(netErr),
+            compatBadge: textOf(inst.renderStatusBadge(compatErr)),
+            compatSection: textOf(inst.renderLatestSection(compatErr)),
+            compatFlashDisabled: flashDisabled(compatErr),
+            urlCompatBadge: textOf(inst.renderStatusBadge(urlCompatErr)),
+            urlCompatSection: textOf(inst.renderLatestSection(urlCompatErr)),
+            updateBadge: textOf(inst.renderStatusBadge(updateOk)),
+            updateFlashDisabled: flashDisabled(updateOk),
+            upToDateBadge: textOf(inst.renderStatusBadge(upToDateOk)),
+        };
+        process.stdout.write(JSON.stringify(out));
+        """
+    )
+
+    res = subprocess.run(
+        ["node", "-e", harness, str(JS_VIEW_FILE)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    out = json.loads(res.stdout)
+
+    # Network/API error -> Check failed + Error: (NOT Incompatible / Safety Check Failed)
+    assert out["netBadge"] == "Check failed"
+    assert "Error: Failed to fetch latest release" in out["netSection"]
+    assert "Safety Check Failed" not in out["netSection"]
+    assert out["netFlashDisabled"] is True
+
+    # Manifest board mismatch -> Incompatible + Safety Check Failed
+    assert out["compatBadge"] == "Incompatible"
+    assert "Safety Check Failed: Incompatible board" in out["compatSection"]
+    assert out["compatFlashDisabled"] is True
+
+    # Manifest disallowed URL -> Incompatible + Safety Check Failed
+    assert out["urlCompatBadge"] == "Incompatible"
+    assert "Safety Check Failed: Image URL is not from an allowlisted GitHub host" in out["urlCompatSection"]
+
+    # Compatible states
+    assert out["updateBadge"] == "Update available"
+    assert out["updateFlashDisabled"] is False
+    assert out["upToDateBadge"] == "Up to date"
+
 
 
 

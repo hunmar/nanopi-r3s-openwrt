@@ -86,11 +86,19 @@ return view.extend({
 		]);
 	},
 
+	isSafetyMismatch: function(check) {
+		return Boolean(
+			check &&
+			check.compatible === false &&
+			(check.manifest_board_name || check.manifest_rootfs_type || check.image_url)
+		);
+	},
+
 	renderStatusBadge: function(check) {
 		if (!check)
 			return E('span', { 'class': 'label' }, _('Not checked'));
 
-		if (check.compatible === false && check.error)
+		if (this.isSafetyMismatch(check))
 			return E('span', { 'class': 'label alert-message danger', 'style': 'padding: 2px 8px;' }, _('Incompatible'));
 
 		if (!check.ok)
@@ -134,7 +142,7 @@ return view.extend({
 
 		if (check && check.error) {
 			nodes.push(E('div', { 'class': 'alert-message danger', 'style': 'margin-bottom: 1em;' }, [
-				E('strong', {}, check.compatible === false ? _('Safety Check Failed: ') : _('Error: ')),
+				E('strong', {}, this.isSafetyMismatch(check) ? _('Safety Check Failed: ') : _('Error: ')),
 				E('span', {}, check.error)
 			]));
 		}

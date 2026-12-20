@@ -138,9 +138,9 @@ is_allowed_download_url() {
 	[ -n "$url" ] || return 1
 	is_valid_repo "$repo" || return 1
 
-	# Reject multi-line strings, whitespace, control chars, shell metacharacters, or path traversal
+	# Reject multi-line strings, whitespace, control chars, backslashes, shell metacharacters, or path traversal
 	if ! printf '%s\n' "$url" | awk '
-	NR == 1 && /^[A-Za-z0-9._~:\/?#\[\]@!&()+*,=%-]+$/ { ok = 1 }
+	NR == 1 && $0 ~ "^[A-Za-z0-9._~:/?#@!&()+*,=%-]+$" { ok = 1 }
 	NR > 1 { ok = 0 }
 	/\/\.\.\// || /\/\.\.$/ { ok = 0 }
 	END { exit (ok ? 0 : 1) }'; then
@@ -452,7 +452,7 @@ cmd_download() {
 	fi
 
 	avail_kb="$(df -k "$TMP_DIR" 2>/dev/null | awk 'NR > 1 && NF >= 4 { a = $(NF - 2) } END { print a }')"
-	if ! printf '%s' "$avail_kb" | awk '/^[0-9]+$/ { ok = 1 } END { exit (ok ? 0 : 1) }'; then
+	if ! printf '%s\n' "$avail_kb" | awk 'NR == 1 && /^[0-9]+$/ { ok = 1 } NR > 1 { ok = 0 } END { exit (ok ? 0 : 1) }'; then
 		download_fail "Unable to determine free space in ${TMP_DIR}"
 		return 0
 	fi
@@ -529,7 +529,7 @@ cmd_flash() {
 	fi
 
 	delay="$FLASH_DELAY"
-	if ! printf '%s' "$delay" | awk '/^[0-9]+$/ { ok = 1 } END { exit (ok ? 0 : 1) }'; then
+	if ! printf '%s\n' "$delay" | awk 'NR == 1 && /^[0-9]+$/ { ok = 1 } NR > 1 { ok = 0 } END { exit (ok ? 0 : 1) }'; then
 		delay="2"
 	fi
 
