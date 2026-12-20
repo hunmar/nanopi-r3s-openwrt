@@ -1,0 +1,15 @@
+{
+	"luci-app-gh-sysupgrade": {
+		"description": "Grant access to GitHub Sysupgrade firmware updater",
+		"read": {
+			"ubus": {
+				"gh_sysupgrade": [ "status", "check" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"gh_sysupgrade": [ "download", "flash" ]
+			}
+		}
+	}
+}
