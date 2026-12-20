@@ -5,6 +5,7 @@
 
 USE_PROCD=1
 START=80
+STOP=10
 
 PROG="/usr/sbin/tailscaled"
 DEFAULT_NO_PROXY="127.0.0.1,localhost,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10"

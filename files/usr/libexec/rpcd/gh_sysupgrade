@@ -18,6 +18,7 @@ IMAGE_FILE="${TMP_DIR}/gh-sysupgrade.img.gz"
 VERIFIED_FILE="${TMP_DIR}/gh-sysupgrade.verified"
 MANIFEST_CACHE="${TMP_DIR}/gh-sysupgrade.manifest.json"
 LOCK_DIR="${TMP_DIR}/gh-sysupgrade.lock"
+DL_STATE_FILE="${TMP_DIR}/gh-sysupgrade.dlstate"
 
 DEFAULT_REPO="hunmar/nanopi-r3s-openwrt"
 
@@ -68,22 +69,28 @@ is_valid_repo() {
 	END { exit (ok ? 0 : 1) }'
 }
 
-get_repo() {
-	repo=""
+get_uci_opt() {
+	opt="$1"
+	val=""
 	if command -v uci >/dev/null 2>&1; then
 		for key in \
-			gh_sysupgrade.main.repo \
-			gh_sysupgrade.settings.repo \
-			gh_sysupgrade.@settings[0].repo \
-			gh_sysupgrade.@gh_sysupgrade[0].repo \
-			gh_sysupgrade.@config[0].repo; do
+			"gh_sysupgrade.main.${opt}" \
+			"gh_sysupgrade.settings.${opt}" \
+			"gh_sysupgrade.@settings[0].${opt}" \
+			"gh_sysupgrade.@gh_sysupgrade[0].${opt}" \
+			"gh_sysupgrade.@config[0].${opt}"; do
 			val="$(uci -q get "$key" 2>/dev/null || true)"
 			if [ -n "$val" ]; then
-				repo="$val"
-				break
+				printf '%s' "$val"
+				return 0
 			fi
 		done
 	fi
+	return 0
+}
+
+get_repo() {
+	repo="$(get_uci_opt repo)"
 	if [ -z "$repo" ]; then
 		repo="$(read_kv_file "$FIRMWARE_RELEASE" "FIRMWARE_REPO")"
 	fi
@@ -91,6 +98,37 @@ get_repo() {
 		repo="$DEFAULT_REPO"
 	fi
 	printf '%s' "$repo"
+}
+
+get_keep_settings_default() {
+	raw="$(get_uci_opt keep_settings)"
+	case "$raw" in
+		0|false|FALSE|no) printf 'false' ;;
+		*) printf 'true' ;;
+	esac
+}
+
+curl_fetch_url() {
+	out_file="$1"
+	url="$2"
+	shift 2
+	p1="${GH_SYSUPGRADE_PROXY:-$(get_uci_opt proxy)}"
+	p2="${GH_SYSUPGRADE_FALLBACK_PROXY:-$(get_uci_opt fallback_proxy)}"
+
+	for prx in "$p1" "$p2" ""; do
+		rm -f "$out_file"
+		if [ -n "$prx" ]; then
+			if curl -fsSL --proxy "$prx" "$@" -o "$out_file" "$url" 2>/dev/null && [ -s "$out_file" ]; then
+				return 0
+			fi
+		else
+			if curl -fsSL "$@" -o "$out_file" "$url" 2>/dev/null && [ -s "$out_file" ]; then
+				return 0
+			fi
+		fi
+	done
+	rm -f "$out_file"
+	return 1
 }
 
 get_board_name() {
@@ -154,6 +192,9 @@ is_allowed_download_url() {
 		"https://objects.githubusercontent.com/"[A-Za-z0-9._-]*)
 			return 0
 			;;
+		"https://release-assets.githubusercontent.com/"[A-Za-z0-9._-]*)
+			return 0
+			;;
 		*)
 			return 1
 			;;
@@ -187,6 +228,12 @@ cmd_list() {
 		"sha256": "str",
 		"size": 0
 	},
+	"download_start": {
+		"url": "str",
+		"sha256": "str",
+		"size": 0
+	},
+	"download_status": {},
 	"flash": {
 		"keep_settings": true
 	}
@@ -226,11 +273,13 @@ cmd_status() {
 		staged_sha="$STAGED_SHA256"
 		staged_sz="$STAGED_SIZE"
 	fi
+	keep_default="$(get_keep_settings_default)"
 
-	printf '{"ok":true,"repo":"%s","board_name":"%s","rootfs_type":"%s","staged":%s,"staged_sha256":"%s","staged_size":%s,"installed":{"firmware_repo":"%s","firmware_tag":"%s","openwrt_version":"%s","build_date":"%s","build_sha":"%s","target_profile":"%s","rootfs_type":"%s","distrib_id":"%s","distrib_release":"%s","distrib_revision":"%s","distrib_target":"%s","distrib_arch":"%s","distrib_description":"%s"}}\n' \
+	printf '{"ok":true,"repo":"%s","board_name":"%s","rootfs_type":"%s","keep_settings":%s,"staged":%s,"staged_sha256":"%s","staged_size":%s,"installed":{"firmware_repo":"%s","firmware_tag":"%s","openwrt_version":"%s","build_date":"%s","build_sha":"%s","target_profile":"%s","rootfs_type":"%s","distrib_id":"%s","distrib_release":"%s","distrib_revision":"%s","distrib_target":"%s","distrib_arch":"%s","distrib_description":"%s"}}\n' \
 		"$(json_escape "$repo")" \
 		"$(json_escape "$board_name")" \
 		"$(json_escape "$rootfs_type")" \
+		"$keep_default" \
 		"$staged_bool" \
 		"$(json_escape "$staged_sha")" \
 		"$staged_sz" \
@@ -270,10 +319,10 @@ cmd_check() {
 	rm -f "$api_tmp" "$manifest_tmp"
 
 	api_url="${API_BASE%/}/repos/${repo}/releases/latest"
-	if ! curl -fsSL --connect-timeout 15 --max-time 30 \
+	if ! curl_fetch_url "$api_tmp" "$api_url" \
+		--connect-timeout 15 --max-time 30 \
 		-H "Accept: application/vnd.github+json" \
-		-H "User-Agent: luci-app-gh-sysupgrade" \
-		-o "$api_tmp" "$api_url" 2>/dev/null || [ ! -s "$api_tmp" ]; then
+		-H "User-Agent: luci-app-gh-sysupgrade"; then
 		rm -f "$api_tmp" "$manifest_tmp"
 		cmd_check_error "Failed to fetch latest release from GitHub API (${api_url})"
 		return 0
@@ -294,9 +343,9 @@ cmd_check() {
 		return 0
 	fi
 
-	if ! curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 30 \
-		-H "User-Agent: luci-app-gh-sysupgrade" \
-		-o "$manifest_tmp" "$manifest_url" 2>/dev/null || [ ! -s "$manifest_tmp" ]; then
+	if ! curl_fetch_url "$manifest_tmp" "$manifest_url" \
+		--proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 30 \
+		-H "User-Agent: luci-app-gh-sysupgrade"; then
 		rm -f "$manifest_tmp"
 		cmd_check_error "Failed to download release-manifest.json"
 		return 0
@@ -384,28 +433,58 @@ LOCK_OWNED=0
 
 release_lock() {
 	if [ "$LOCK_OWNED" -eq 1 ]; then
-		rmdir "$LOCK_DIR" 2>/dev/null || rm -rf "$LOCK_DIR" 2>/dev/null || true
+		rm -rf "$LOCK_DIR" 2>/dev/null || true
 		LOCK_OWNED=0
 	fi
 }
 
 acquire_lock() {
 	if mkdir "$LOCK_DIR" 2>/dev/null; then
+		printf '%s\n' "$$" > "${LOCK_DIR}/pid" 2>/dev/null || true
 		LOCK_OWNED=1
 		trap 'release_lock' EXIT INT TERM HUP
 		return 0
 	fi
+	# Reclaim stale lock only if a PID was recorded and that process is dead
+	if [ -f "${LOCK_DIR}/pid" ]; then
+		old_pid="$(awk 'NR == 1 && /^[0-9]+$/ { print; exit }' "${LOCK_DIR}/pid" 2>/dev/null || true)"
+		if [ -n "$old_pid" ] && ! kill -0 "$old_pid" 2>/dev/null; then
+			rm -rf "$LOCK_DIR" 2>/dev/null || true
+			if mkdir "$LOCK_DIR" 2>/dev/null; then
+				printf '%s\n' "$$" > "${LOCK_DIR}/pid" 2>/dev/null || true
+				LOCK_OWNED=1
+				trap 'release_lock' EXIT INT TERM HUP
+				return 0
+			fi
+		fi
+	fi
 	return 1
+}
+
+write_dl_state() {
+	st="$1"
+	exp_sz="$2"
+	sha="$3"
+	err="$4"
+	tmp_st="${DL_STATE_FILE}.tmp.$$"
+	{
+		printf 'STATE=%s\n' "$st"
+		printf 'EXPECTED_SIZE=%s\n' "$exp_sz"
+		printf 'SHA256=%s\n' "$sha"
+		printf 'ERROR=%s\n' "$err"
+	} > "$tmp_st"
+	mv -f "$tmp_st" "$DL_STATE_FILE"
 }
 
 download_fail() {
 	rm -f "$IMAGE_FILE" "$VERIFIED_FILE"
+	write_dl_state "error" "${req_size:-0}" "" "$1"
 	release_lock
 	printf '{"ok":false,"verified":false,"error":"%s"}\n' "$(json_escape "$1")"
 	return 0
 }
 
-cmd_download() {
+parse_download_args() {
 	input_tmp="${TMP_DIR}/gh-sysupgrade.req.$$"
 	cat > "$input_tmp"
 
@@ -424,25 +503,82 @@ cmd_download() {
 		[ -n "$req_sha" ] || req_sha="$(jsonfilter -i "$MANIFEST_CACHE" -e '@.image_sha256' 2>/dev/null | awk '{ print tolower($0) }' || true)"
 		[ -n "$req_size" ] || req_size="$(jsonfilter -i "$MANIFEST_CACHE" -e '@.image_size' 2>/dev/null || true)"
 	fi
+}
 
+validate_download_request() {
 	repo="$(get_repo)"
 	if ! is_valid_repo "$repo"; then
-		printf '{"ok":false,"verified":false,"error":"%s"}\n' "$(json_escape "Invalid configured repository: ${repo}")"
-		return 0
+		DL_VAL_ERR="Invalid configured repository: ${repo}"
+		return 1
 	fi
-
 	if [ -z "$req_url" ] || ! is_allowed_download_url "$req_url" "$repo"; then
-		printf '{"ok":false,"verified":false,"error":"%s"}\n' "$(json_escape "Download URL is not from an allowlisted GitHub host")"
-		return 0
+		DL_VAL_ERR="Download URL is not from an allowlisted GitHub host"
+		return 1
 	fi
-
 	if ! is_valid_sha256 "$req_sha"; then
-		printf '{"ok":false,"verified":false,"error":"%s"}\n' "$(json_escape "Invalid or missing expected SHA256 checksum")"
-		return 0
+		DL_VAL_ERR="Invalid or missing expected SHA256 checksum"
+		return 1
+	fi
+	if ! is_positive_int "$req_size"; then
+		DL_VAL_ERR="Invalid or missing image size"
+		return 1
+	fi
+	DL_VAL_ERR=""
+	return 0
+}
+
+run_download_body() {
+	avail_kb="$(df -k "$TMP_DIR" 2>/dev/null | awk 'NR > 1 && NF >= 4 { a = $(NF - 2) } END { print a }')"
+	if ! printf '%s\n' "$avail_kb" | awk 'NR == 1 && /^[0-9]+$/ { ok = 1 } NR > 1 { ok = 0 } END { exit (ok ? 0 : 1) }'; then
+		DL_RUN_ERR="Unable to determine free space in ${TMP_DIR}"
+		return 1
 	fi
 
-	if ! is_positive_int "$req_size"; then
-		printf '{"ok":false,"verified":false,"error":"%s"}\n' "$(json_escape "Invalid or missing image size")"
+	if ! awk -v avail_kb="$avail_kb" -v size="$req_size" 'BEGIN { exit !((avail_kb * 1024) >= (2 * size + 33554432)) }'; then
+		req_bytes="$(awk -v size="$req_size" 'BEGIN { printf "%.0f", (2 * size + 33554432) }')"
+		avail_bytes="$(awk -v avail_kb="$avail_kb" 'BEGIN { printf "%.0f", (avail_kb * 1024) }')"
+		DL_RUN_ERR="Insufficient free space in ${TMP_DIR}: need at least ${req_bytes} bytes, available ${avail_bytes} bytes"
+		return 1
+	fi
+
+	rm -f "$IMAGE_FILE" "$VERIFIED_FILE"
+	write_dl_state "downloading" "$req_size" "" ""
+
+	if ! curl_fetch_url "$IMAGE_FILE" "$req_url" \
+		--proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 600 \
+		--speed-limit 10240 --speed-time 30 --retry 2 --retry-delay 2 \
+		-H "User-Agent: luci-app-gh-sysupgrade"; then
+		DL_RUN_ERR="Failed to download firmware image"
+		return 1
+	fi
+
+	write_dl_state "verifying" "$req_size" "" ""
+	actual_sha="$(sha256sum "$IMAGE_FILE" 2>/dev/null | awk '{ print tolower($1); exit }')"
+	if [ -z "$actual_sha" ] || [ "$actual_sha" != "$req_sha" ]; then
+		DL_RUN_ERR="SHA256 checksum mismatch (expected ${req_sha}, got ${actual_sha:-none})"
+		return 1
+	fi
+
+	su_out=""
+	if ! su_out="$(sysupgrade -T "$IMAGE_FILE" 2>&1)"; then
+		DL_RUN_ERR="sysupgrade -T validation failed: ${su_out}"
+		return 1
+	fi
+
+	marker_tmp="${VERIFIED_FILE}.tmp.$$"
+	printf '%s\n' "$actual_sha" > "$marker_tmp"
+	mv -f "$marker_tmp" "$VERIFIED_FILE"
+
+	actual_size="$(wc -c < "$IMAGE_FILE" | awk '{ print $1 + 0 }')"
+	write_dl_state "ready" "$actual_size" "$actual_sha" ""
+	DL_RUN_ERR=""
+	return 0
+}
+
+cmd_download() {
+	parse_download_args
+	if ! validate_download_request; then
+		printf '{"ok":false,"verified":false,"error":"%s"}\n' "$(json_escape "$DL_VAL_ERR")"
 		return 0
 	fi
 
@@ -451,51 +587,105 @@ cmd_download() {
 		return 0
 	fi
 
-	avail_kb="$(df -k "$TMP_DIR" 2>/dev/null | awk 'NR > 1 && NF >= 4 { a = $(NF - 2) } END { print a }')"
-	if ! printf '%s\n' "$avail_kb" | awk 'NR == 1 && /^[0-9]+$/ { ok = 1 } NR > 1 { ok = 0 } END { exit (ok ? 0 : 1) }'; then
-		download_fail "Unable to determine free space in ${TMP_DIR}"
+	if ! run_download_body; then
+		download_fail "$DL_RUN_ERR"
 		return 0
 	fi
 
-	if ! awk -v avail_kb="$avail_kb" -v size="$req_size" 'BEGIN { exit !((avail_kb * 1024) >= (2 * size + 33554432)) }'; then
-		req_bytes="$(awk -v size="$req_size" 'BEGIN { printf "%.0f", (2 * size + 33554432) }')"
-		avail_bytes="$(awk -v avail_kb="$avail_kb" 'BEGIN { printf "%.0f", (avail_kb * 1024) }')"
-		download_fail "Insufficient free space in ${TMP_DIR}: need at least ${req_bytes} bytes, available ${avail_bytes} bytes"
-		return 0
-	fi
-
-	rm -f "$IMAGE_FILE" "$VERIFIED_FILE"
-
-	if ! curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 600 \
-		-H "User-Agent: luci-app-gh-sysupgrade" \
-		-o "$IMAGE_FILE" "$req_url" 2>/dev/null || [ ! -s "$IMAGE_FILE" ]; then
-		download_fail "Failed to download firmware image"
-		return 0
-	fi
-
-	actual_sha="$(sha256sum "$IMAGE_FILE" 2>/dev/null | awk '{ print tolower($1); exit }')"
-	if [ -z "$actual_sha" ] || [ "$actual_sha" != "$req_sha" ]; then
-		download_fail "SHA256 checksum mismatch (expected ${req_sha}, got ${actual_sha:-none})"
-		return 0
-	fi
-
-	su_out=""
-	if ! su_out="$(sysupgrade -T "$IMAGE_FILE" 2>&1)"; then
-		download_fail "sysupgrade -T validation failed: ${su_out}"
-		return 0
-	fi
-
-	marker_tmp="${VERIFIED_FILE}.tmp.$$"
-	printf '%s\n' "$actual_sha" > "$marker_tmp"
-	mv -f "$marker_tmp" "$VERIFIED_FILE"
-
-	actual_size="$(wc -c < "$IMAGE_FILE" | awk '{ print $1 + 0 }')"
 	release_lock
-
 	printf '{"ok":true,"verified":true,"path":"%s","sha256":"%s","size":%s}\n' \
 		"$(json_escape "$IMAGE_FILE")" \
 		"$(json_escape "$actual_sha")" \
 		"$actual_size"
+}
+
+cmd_download_start() {
+	parse_download_args
+	if ! validate_download_request; then
+		printf '{"ok":false,"started":false,"error":"%s"}\n' "$(json_escape "$DL_VAL_ERR")"
+		return 0
+	fi
+
+	if ! acquire_lock; then
+		printf '{"ok":false,"started":false,"error":"%s"}\n' "$(json_escape "Another download or upgrade operation is already in progress")"
+		return 0
+	fi
+
+	write_dl_state "downloading" "$req_size" "" ""
+	# Hand off lock ownership to the detached background worker
+	LOCK_OWNED=0
+	trap - EXIT INT TERM HUP
+
+	if command -v setsid >/dev/null 2>&1; then
+		setsid "$0" _download_worker "$req_url" "$req_sha" "$req_size" </dev/null >/dev/null 2>&1 &
+	else
+		sh -c 'trap "" HUP; exec "$1" _download_worker "$2" "$3" "$4"' _ "$0" "$req_url" "$req_sha" "$req_size" </dev/null >/dev/null 2>&1 &
+	fi
+	printf '{"ok":true,"started":true,"state":"downloading","expected_size":%s}\n' "$req_size"
+}
+
+cmd_download_worker() {
+	req_url="$1"
+	req_sha="$2"
+	req_size="$3"
+	LOCK_OWNED=1
+	printf '%s\n' "$$" > "${LOCK_DIR}/pid" 2>/dev/null || true
+	trap 'release_lock' EXIT INT TERM HUP
+
+	if ! run_download_body; then
+		rm -f "$IMAGE_FILE" "$VERIFIED_FILE"
+		write_dl_state "error" "${req_size:-0}" "" "$DL_RUN_ERR"
+		release_lock
+		exit 1
+	fi
+	release_lock
+	exit 0
+}
+
+cmd_download_status() {
+	st="$(read_kv_file "$DL_STATE_FILE" "STATE")"
+	exp_sz="$(read_kv_file "$DL_STATE_FILE" "EXPECTED_SIZE")"
+	st_sha="$(read_kv_file "$DL_STATE_FILE" "SHA256")"
+	st_err="$(read_kv_file "$DL_STATE_FILE" "ERROR")"
+	[ -n "$st" ] || st="idle"
+	is_positive_int "$exp_sz" || exp_sz="0"
+
+	cur_bytes="0"
+	if [ -f "$IMAGE_FILE" ]; then
+		cur_bytes="$(wc -c < "$IMAGE_FILE" 2>/dev/null | awk '{ print $1 + 0 }')"
+	fi
+
+	verified_bool="false"
+	if [ "$st" = "ready" ] && verify_staged_image; then
+		verified_bool="true"
+		st_sha="$STAGED_SHA256"
+		cur_bytes="$STAGED_SIZE"
+	elif [ "$st" = "downloading" ] || [ "$st" = "verifying" ]; then
+		# If lock vanished unexpectedly without reaching ready/error, report interrupted
+		if [ ! -d "$LOCK_DIR" ]; then
+			st="error"
+			st_err="Download worker exited unexpectedly"
+		elif [ -f "${LOCK_DIR}/pid" ]; then
+			wpid="$(awk 'NR == 1 && /^[0-9]+$/ { print; exit }' "${LOCK_DIR}/pid" 2>/dev/null || true)"
+			if [ -n "$wpid" ] && ! kill -0 "$wpid" 2>/dev/null; then
+				rm -rf "$LOCK_DIR" 2>/dev/null || true
+				st="error"
+				st_err="Download worker terminated unexpectedly"
+			fi
+		fi
+	fi
+
+	ok_bool="true"
+	[ "$st" = "error" ] && ok_bool="false"
+
+	printf '{"ok":%s,"state":"%s","downloaded_bytes":%s,"expected_size":%s,"verified":%s,"sha256":"%s","error":"%s"}\n' \
+		"$ok_bool" \
+		"$(json_escape "$st")" \
+		"$cur_bytes" \
+		"$exp_sz" \
+		"$verified_bool" \
+		"$(json_escape "$st_sha")" \
+		"$(json_escape "$st_err")"
 }
 
 cmd_flash() {
@@ -555,6 +745,9 @@ case "${1:-}" in
 	list)
 		cmd_list
 		;;
+	_download_worker)
+		cmd_download_worker "${2:-}" "${3:-}" "${4:-}"
+		;;
 	call)
 		case "${2:-}" in
 			status)
@@ -565,6 +758,12 @@ case "${1:-}" in
 				;;
 			download)
 				cmd_download
+				;;
+			download_start)
+				cmd_download_start
+				;;
+			download_status)
+				cmd_download_status
 				;;
 			flash)
 				cmd_flash

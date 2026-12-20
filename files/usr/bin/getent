@@ -1,0 +1,29 @@
+#!/bin/sh
+# Minimal POSIX getent shim for OpenWrt (musl) to silence tailscaled SSH log noise
+
+db="${1:-}"
+shift 2>/dev/null || true
+
+case "$db" in
+	passwd) file="/etc/passwd" ;;
+	group)  file="/etc/group" ;;
+	*)      exit 1 ;;
+esac
+
+[ -r "$file" ] || exit 2
+
+if [ "$#" -eq 0 ]; then
+	cat "$file"
+	exit 0
+fi
+
+rc=0
+for key in "$@"; do
+	line="$(awk -F: -v k="$key" '$1 == k || $3 == k { print; found = 1; exit } END { if (!found) exit 2 }' "$file")"
+	if [ "$?" -eq 0 ] && [ -n "$line" ]; then
+		printf '%s\n' "$line"
+	else
+		rc=2
+	fi
+done
+exit "$rc"

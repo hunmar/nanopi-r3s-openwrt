@@ -225,6 +225,7 @@ curl_fetch() {
 configure_imagebuilder_feeds() {
   local ib_dir="$1"
   local feeds_file="$2"
+  local staged_dir="${3:-}"
   local allow_local_http="${ALLOW_LOCAL_HTTP_URLS:-0}"
 
   validate_feeds_json "${feeds_file}"
@@ -241,6 +242,12 @@ configure_imagebuilder_feeds() {
     validate_pem_public_key "${key_dest}"
     if ! grep -Fxq "${index_url}" "${ib_dir}/repositories"; then
       printf '%s\n' "${index_url}" >> "${ib_dir}/repositories"
+    fi
+    # Also embed the signed feed key + repository definition inside target rootfs (/etc/apk/)
+    if [[ -n "${staged_dir}" ]]; then
+      mkdir -p "${staged_dir}/etc/apk/keys" "${staged_dir}/etc/apk/repositories.d"
+      cp "${key_dest}" "${staged_dir}/etc/apk/keys/${key_filename}"
+      printf '%s\n' "${index_url}" > "${staged_dir}/etc/apk/repositories.d/${feed_name}.list"
     fi
   done < <(
     "${PYTHON_BIN}" - "${feeds_file}" <<'PY'
@@ -596,8 +603,8 @@ PY
   tar --zstd -xf "${archive_path}" -C "${WORK_DIR}"
   [[ -d "${ib_dir}" ]] || die "Expected extracted ImageBuilder directory not found: ${ib_dir}"
 
-  # 6. Configure Nikki apk feed + luci-theme-argon .apk asset
-  configure_imagebuilder_feeds "${ib_dir}" "${feeds_file}"
+  # 6. Configure Nikki apk feed (both ImageBuilder and target /etc/apk/) + luci-theme-argon .apk asset
+  configure_imagebuilder_feeds "${ib_dir}" "${feeds_file}" "${staged_files}"
 
   # 7. Set CONFIG_TARGET_ROOTFS_PARTSIZE in .config (and pass ROOTFS_PARTSIZE to make image)
   set_rootfs_partsize "${ib_dir}/.config" "${ROOTFS_PARTSIZE_MB}"

@@ -3,12 +3,12 @@
 		"description": "Grant access to GitHub Sysupgrade firmware updater",
 		"read": {
 			"ubus": {
-				"gh_sysupgrade": [ "status", "check" ]
+				"gh_sysupgrade": [ "status", "check", "download_status" ]
 			}
 		},
 		"write": {
 			"ubus": {
-				"gh_sysupgrade": [ "download", "flash" ]
+				"gh_sysupgrade": [ "download", "download_start", "flash" ]
 			}
 		}
 	}

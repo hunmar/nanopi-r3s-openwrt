@@ -375,8 +375,8 @@ def test_acl_json_valid_and_grants_admin_ubus_permissions() -> None:
     assert entry.get("description")
     read_methods = set(entry["read"]["ubus"]["gh_sysupgrade"])
     write_methods = set(entry["write"]["ubus"]["gh_sysupgrade"])
-    assert read_methods == {"status", "check"}
-    assert write_methods == {"download", "flash"}
+    assert read_methods == {"status", "check", "download_status"}
+    assert write_methods == {"download", "download_start", "flash"}
 
 
 def test_menu_json_valid_and_registers_system_view() -> None:
@@ -414,10 +414,12 @@ def test_luci_js_view_valid_syntax_and_required_contracts() -> None:
 def test_rpcd_list_declares_all_methods(sandbox: Sandbox) -> None:
     rc, data, err = sandbox.run("list")
     assert rc == 0, err
-    assert set(data.keys()) == {"status", "check", "download", "flash"}
+    assert set(data.keys()) == {"status", "check", "download", "download_start", "download_status", "flash"}
     assert data["status"] == {}
     assert data["check"] == {}
     assert set(data["download"].keys()) == {"url", "sha256", "size"}
+    assert set(data["download_start"].keys()) == {"url", "sha256", "size"}
+    assert data["download_status"] == {}
     assert "keep_settings" in data["flash"]
 
 

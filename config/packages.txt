@@ -5,6 +5,7 @@ dnsmasq-full
 
 # LuCI web interface and Argon theme
 luci
+luci-ssl
 luci-theme-argon
 luci-app-upnp
 miniupnpd-nftables
@@ -14,6 +15,7 @@ nikki
 luci-app-nikki
 tailscale
 kmod-tun
+kmod-tcp-bbr
 
 # Operations, SSH/SFTP, TLS and diagnostics
 openssh-sftp-server
@@ -26,3 +28,5 @@ ethtool
 mtr-json
 tcpdump-mini
 ip-full
+tc-tiny
+mmc-utils

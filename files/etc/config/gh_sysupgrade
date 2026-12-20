@@ -1,3 +1,5 @@
 config gh_sysupgrade 'main'
 	option repo 'hunmar/nanopi-r3s-openwrt'
 	option keep_settings '1'
+	option proxy 'http://127.0.0.1:1082'
+	option fallback_proxy 'http://127.0.0.1:7899'

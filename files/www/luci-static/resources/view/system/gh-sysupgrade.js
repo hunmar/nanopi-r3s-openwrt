@@ -20,6 +20,17 @@ var callDownload = rpc.declare({
 	params: ['url', 'sha256', 'size']
 });
 
+var callDownloadStart = rpc.declare({
+	object: 'gh_sysupgrade',
+	method: 'download_start',
+	params: ['url', 'sha256', 'size']
+});
+
+var callDownloadStatus = rpc.declare({
+	object: 'gh_sysupgrade',
+	method: 'download_status'
+});
+
 var callFlash = rpc.declare({
 	object: 'gh_sysupgrade',
 	method: 'flash',
@@ -289,20 +300,61 @@ return view.extend({
 		]);
 	},
 
+	pollDownloadUntilReady: function(progressBody) {
+		return new Promise(function(resolve, reject) {
+			var poll = function() {
+				callDownloadStatus()
+					.then(function(st) {
+						if (!st) {
+							reject(new Error(_('Empty response while checking download status.')));
+							return;
+						}
+						if (st.state === 'ready' && st.verified) {
+							resolve(st);
+							return;
+						}
+						if (st.state === 'error' || st.ok === false) {
+							reject(new Error(st.error || _('Firmware download or verification failed.')));
+							return;
+						}
+						if (st.state === 'verifying') {
+							dom.content(progressBody,
+								_('Download complete. Verifying SHA256 checksum and running sysupgrade -T...'));
+						} else {
+							var pct = (st.expected_size > 0)
+								? ' (' + Math.min(100, Math.round((st.downloaded_bytes * 100) / st.expected_size)) + '%)'
+								: '';
+							dom.content(progressBody,
+								_('Downloading firmware image: %s / %s%s... Do not power off the router.')
+									.format(formatBytes(st.downloaded_bytes), formatBytes(st.expected_size), pct));
+						}
+						window.setTimeout(poll, 1500);
+					})
+					.catch(function(err) {
+						reject(err);
+					});
+			};
+			window.setTimeout(poll, 1000);
+		});
+	},
+
 	executeDownloadAndFlash: function(latest, keepSettings) {
 		var self = this;
 		this.busy = true;
 		this.refreshContent();
 
 		var progressBody = E('p', { 'class': 'spinning' },
-			_('Downloading firmware image and verifying SHA256 + sysupgrade -T... Do not power off the router.'));
+			_('Starting firmware download and verification... Do not power off the router.'));
 		ui.showModal(_('Upgrading Firmware'), [ progressBody ]);
 
-		return callDownload(latest.image_url, latest.image_sha256, Number(latest.image_size))
-			.then(function(dlRes) {
-				if (!dlRes || !dlRes.ok) {
-					throw new Error((dlRes && dlRes.error) ? dlRes.error : _('Firmware download or verification failed.'));
+		return callDownloadStart(latest.image_url, latest.image_sha256, Number(latest.image_size))
+			.then(function(startRes) {
+				if (!startRes || !startRes.ok || !startRes.started) {
+					throw new Error((startRes && startRes.error) ? startRes.error : _('Failed to start firmware download.'));
 				}
+				return self.pollDownloadUntilReady(progressBody);
+			})
+			.then(function() {
 				dom.content(progressBody,
 					_('Image verified successfully (SHA256 & sysupgrade -T passed). Starting sysupgrade...'));
 				return callFlash(Boolean(keepSettings));
@@ -333,6 +385,9 @@ return view.extend({
 	render: function(data) {
 		this.statusData = data[0];
 		this.checkData = data[1];
+		if (this.statusData && typeof this.statusData.keep_settings === 'boolean') {
+			this.keepSettings = this.statusData.keep_settings;
+		}
 		this.contentContainer = E('div', {});
 		this.refreshContent();
 
