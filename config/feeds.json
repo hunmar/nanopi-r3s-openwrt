@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "openwrt_series": "25.12",
+  "apk_feeds": [
+    {
+      "name": "nikki",
+      "url": "https://nikkinikki.pages.dev/openwrt-25.12/aarch64_generic/nikki",
+      "index_url": "https://nikkinikki.pages.dev/openwrt-25.12/aarch64_generic/nikki/packages.adb",
+      "key_url": "https://nikkinikki.pages.dev/openwrt-25.12/public-key.pem",
+      "key_filename": "nikki.pem",
+      "packages": [
+        "nikki",
+        "luci-app-nikki"
+      ]
+    }
+  ],
+  "github_apk_assets": [
+    {
+      "name": "luci-theme-argon",
+      "repo": "jerrykuku/luci-theme-argon",
+      "release_api_url": "https://api.github.com/repos/jerrykuku/luci-theme-argon/releases/latest",
+      "asset_glob": "luci-theme-argon-*.apk",
+      "asset_regex": "^luci-theme-argon-[0-9].*\\.apk$"
+    }
+  ]
+}

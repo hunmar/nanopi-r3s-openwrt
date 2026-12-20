@@ -1,0 +1,28 @@
+# Minimal OpenWrt 25.12.x package selection for FriendlyElec NanoPi R3S
+# Replace base dnsmasq with dnsmasq-full
+-dnsmasq
+dnsmasq-full
+
+# LuCI web interface and Argon theme
+luci
+luci-theme-argon
+luci-app-upnp
+miniupnpd-nftables
+
+# Proxy & mesh networking
+nikki
+luci-app-nikki
+tailscale
+kmod-tun
+
+# Operations, SSH/SFTP, TLS and diagnostics
+openssh-sftp-server
+curl
+ca-bundle
+bash
+htop
+nano
+ethtool
+mtr-json
+tcpdump-mini
+ip-full
