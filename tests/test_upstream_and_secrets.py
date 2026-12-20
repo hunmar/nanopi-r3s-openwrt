@@ -134,7 +134,7 @@ def test_feeds_json_defines_only_nikki_and_argon_without_immortalwrt() -> None:
     nikki = apk_feeds[0]
     assert nikki["name"] == "nikki"
     assert nikki["url"] == "https://nikkinikki.pages.dev/openwrt-25.12/aarch64_generic/nikki"
-    assert nikki["key_url"] == "https://nikkinikki.pages.dev/openwrt-25.12/public-key.pem"
+    assert nikki["key_url"] == "https://nikkinikki.pages.dev/public-key.pem"
 
     gh_assets = data["github_apk_assets"]
     assert len(gh_assets) == 1
@@ -517,7 +517,7 @@ def test_check_secrets_allows_rfc1918_cgnat_doc_ips_and_var_refs(tmp_path: Path)
                 "PASSWORD=$ROUTER_PASS",
                 "option password ''",
                 "URL=https://downloads.openwrt.org/releases/25.12.6/targets/rockchip/armv8/",
-                "KEY_URL=https://nikkinikki.pages.dev/openwrt-25.12/public-key.pem",
+                "KEY_URL=https://nikkinikki.pages.dev/public-key.pem",
                 "# -----BEGIN PUBLIC KEY-----",
                 "GITHUB_TOKEN=${{ secrets.GITHUB_TOKEN }}",
             ]

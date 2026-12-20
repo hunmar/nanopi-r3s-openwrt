@@ -6,7 +6,7 @@
       "name": "nikki",
       "url": "https://nikkinikki.pages.dev/openwrt-25.12/aarch64_generic/nikki",
       "index_url": "https://nikkinikki.pages.dev/openwrt-25.12/aarch64_generic/nikki/packages.adb",
-      "key_url": "https://nikkinikki.pages.dev/openwrt-25.12/public-key.pem",
+      "key_url": "https://nikkinikki.pages.dev/public-key.pem",
       "key_filename": "nikki.pem",
       "packages": [
         "nikki",
