@@ -1,0 +1,13 @@
+{
+	"admin/system/gh-sysupgrade": {
+		"title": "GitHub Sysupgrade",
+		"order": 75,
+		"action": {
+			"type": "view",
+			"path": "system/gh-sysupgrade"
+		},
+		"depends": {
+			"acl": [ "luci-app-gh-sysupgrade" ]
+		}
+	}
+}

@@ -1,0 +1,582 @@
+#!/bin/sh
+# rpcd ubus backend for luci-app-gh-sysupgrade (POSIX sh)
+# Supports: list, call status, call check, call download, call flash
+
+set -u
+
+ROOT_DIR="${GH_SYSUPGRADE_ROOT:-}"
+TMP_DIR="${GH_SYSUPGRADE_TMP:-/tmp}"
+API_BASE="${GH_SYSUPGRADE_API_BASE:-https://api.github.com}"
+FLASH_DELAY="${GH_SYSUPGRADE_FLASH_DELAY:-2}"
+
+FIRMWARE_RELEASE="${ROOT_DIR}/etc/firmware-release"
+OPENWRT_RELEASE="${ROOT_DIR}/etc/openwrt_release"
+BOARD_NAME_FILE="${ROOT_DIR}/tmp/sysinfo/board_name"
+PROC_MOUNTS="${ROOT_DIR}/proc/mounts"
+
+IMAGE_FILE="${TMP_DIR}/gh-sysupgrade.img.gz"
+VERIFIED_FILE="${TMP_DIR}/gh-sysupgrade.verified"
+MANIFEST_CACHE="${TMP_DIR}/gh-sysupgrade.manifest.json"
+LOCK_DIR="${TMP_DIR}/gh-sysupgrade.lock"
+
+DEFAULT_REPO="hunmar/nanopi-r3s-openwrt"
+
+json_escape() {
+	printf '%s\n' "$1" | awk '
+	{
+		if (NR > 1) printf "\\n"
+		n = length($0)
+		for (i = 1; i <= n; i++) {
+			c = substr($0, i, 1)
+			if (c == "\\") printf "\\\\"
+			else if (c == "\"") printf "\\\""
+			else if (c == "\r") printf "\\r"
+			else if (c == "\t") printf "\\t"
+			else if (c == "\b") printf "\\b"
+			else if (c == "\f") printf "\\f"
+			else printf "%s", c
+		}
+	}'
+}
+
+read_kv_file() {
+	file="$1"
+	key="$2"
+	[ -r "$file" ] || return 0
+	awk -v k="$key" '
+	BEGIN { FS = "=" }
+	/^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+	$1 == k {
+		val = substr($0, length(k) + 2)
+		sub(/\r$/, "", val)
+		if ((substr(val, 1, 1) == "\"" && substr(val, length(val), 1) == "\"") ||
+		    (substr(val, 1, 1) == "\047" && substr(val, length(val), 1) == "\047")) {
+			val = substr(val, 2, length(val) - 2)
+		}
+		print val
+		exit
+	}' "$file"
+}
+
+is_valid_repo() {
+	case "$1" in
+		*..*|"") return 1 ;;
+	esac
+	printf '%s\n' "$1" | awk '
+	NR == 1 && /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/ { ok = 1 }
+	NR > 1 { ok = 0 }
+	END { exit (ok ? 0 : 1) }'
+}
+
+get_repo() {
+	repo=""
+	if command -v uci >/dev/null 2>&1; then
+		for key in \
+			gh_sysupgrade.main.repo \
+			gh_sysupgrade.settings.repo \
+			gh_sysupgrade.@settings[0].repo \
+			gh_sysupgrade.@gh_sysupgrade[0].repo \
+			gh_sysupgrade.@config[0].repo; do
+			val="$(uci -q get "$key" 2>/dev/null || true)"
+			if [ -n "$val" ]; then
+				repo="$val"
+				break
+			fi
+		done
+	fi
+	if [ -z "$repo" ]; then
+		repo="$(read_kv_file "$FIRMWARE_RELEASE" "FIRMWARE_REPO")"
+	fi
+	if [ -z "$repo" ]; then
+		repo="$DEFAULT_REPO"
+	fi
+	printf '%s' "$repo"
+}
+
+get_board_name() {
+	if [ -r "$BOARD_NAME_FILE" ]; then
+		awk 'NR == 1 { sub(/\r$/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print; exit }' "$BOARD_NAME_FILE"
+	fi
+}
+
+get_rootfs_type() {
+	fs=""
+	if [ -r "$PROC_MOUNTS" ]; then
+		fs="$(awk '
+		$2 == "/" && $3 == "ext4" { found = "ext4"; exit }
+		$2 == "/rom" && $3 == "squashfs" { rom = "squashfs" }
+		$2 == "/" && $3 != "rootfs" && $3 != "overlay" { root = $3 }
+		END {
+			if (found != "") print found
+			else if (rom != "") print rom
+			else if (root != "") print root
+		}' "$PROC_MOUNTS")"
+	fi
+	if [ -z "$fs" ]; then
+		fs="$(read_kv_file "$FIRMWARE_RELEASE" "ROOTFS_TYPE")"
+	fi
+	printf '%s' "$fs"
+}
+
+is_valid_sha256() {
+	printf '%s\n' "$1" | awk '
+	NR == 1 && length($0) == 64 && /^[0-9a-fA-F]+$/ { ok = 1 }
+	NR > 1 { ok = 0 }
+	END { exit (ok ? 0 : 1) }'
+}
+
+is_positive_int() {
+	printf '%s\n' "$1" | awk '
+	NR == 1 && /^[0-9]+$/ && ($0 + 0) > 0 { ok = 1 }
+	NR > 1 { ok = 0 }
+	END { exit (ok ? 0 : 1) }'
+}
+
+is_allowed_download_url() {
+	url="$1"
+	repo="$2"
+	[ -n "$url" ] || return 1
+	is_valid_repo "$repo" || return 1
+
+	# Reject multi-line strings, whitespace, control chars, backslashes, shell metacharacters, or path traversal
+	if ! printf '%s\n' "$url" | awk '
+	NR == 1 && $0 ~ "^[A-Za-z0-9._~:/?#@!&()+*,=%-]+$" { ok = 1 }
+	NR > 1 { ok = 0 }
+	/\/\.\.\// || /\/\.\.$/ { ok = 0 }
+	END { exit (ok ? 0 : 1) }'; then
+		return 1
+	fi
+
+	case "$url" in
+		"https://github.com/${repo}/releases/download/"[A-Za-z0-9._-]*)
+			return 0
+			;;
+		"https://objects.githubusercontent.com/"[A-Za-z0-9._-]*)
+			return 0
+			;;
+		*)
+			return 1
+			;;
+	esac
+}
+
+verify_staged_image() {
+	STAGED_SHA256=""
+	STAGED_SIZE=0
+	[ -f "$IMAGE_FILE" ] && [ -s "$IMAGE_FILE" ] || return 1
+	[ -f "$VERIFIED_FILE" ] && [ -r "$VERIFIED_FILE" ] || return 1
+
+	expected="$(awk 'NR == 1 { sub(/\r$/, ""); print tolower($1); exit }' "$VERIFIED_FILE")"
+	is_valid_sha256 "$expected" || return 1
+
+	actual="$(sha256sum "$IMAGE_FILE" 2>/dev/null | awk '{ print tolower($1); exit }')"
+	[ -n "$actual" ] && [ "$actual" = "$expected" ] || return 1
+
+	STAGED_SHA256="$actual"
+	STAGED_SIZE="$(wc -c < "$IMAGE_FILE" | awk '{ print $1 + 0 }')"
+	return 0
+}
+
+cmd_list() {
+	cat <<'EOF'
+{
+	"status": {},
+	"check": {},
+	"download": {
+		"url": "str",
+		"sha256": "str",
+		"size": 0
+	},
+	"flash": {
+		"keep_settings": true
+	}
+}
+EOF
+}
+
+cmd_status() {
+	repo="$(get_repo)"
+	board_name="$(get_board_name)"
+	rootfs_type="$(get_rootfs_type)"
+
+	fw_repo="$(read_kv_file "$FIRMWARE_RELEASE" "FIRMWARE_REPO")"
+	fw_tag="$(read_kv_file "$FIRMWARE_RELEASE" "FIRMWARE_TAG")"
+	fw_owrt="$(read_kv_file "$FIRMWARE_RELEASE" "OPENWRT_VERSION")"
+	fw_date="$(read_kv_file "$FIRMWARE_RELEASE" "BUILD_DATE")"
+	fw_sha="$(read_kv_file "$FIRMWARE_RELEASE" "BUILD_SHA")"
+	fw_profile="$(read_kv_file "$FIRMWARE_RELEASE" "TARGET_PROFILE")"
+	fw_rootfs="$(read_kv_file "$FIRMWARE_RELEASE" "ROOTFS_TYPE")"
+
+	dist_id="$(read_kv_file "$OPENWRT_RELEASE" "DISTRIB_ID")"
+	dist_rel="$(read_kv_file "$OPENWRT_RELEASE" "DISTRIB_RELEASE")"
+	dist_rev="$(read_kv_file "$OPENWRT_RELEASE" "DISTRIB_REVISION")"
+	dist_target="$(read_kv_file "$OPENWRT_RELEASE" "DISTRIB_TARGET")"
+	dist_arch="$(read_kv_file "$OPENWRT_RELEASE" "DISTRIB_ARCH")"
+	dist_desc="$(read_kv_file "$OPENWRT_RELEASE" "DISTRIB_DESCRIPTION")"
+
+	if [ -z "$fw_owrt" ]; then
+		fw_owrt="$dist_rel"
+	fi
+
+	staged_bool="false"
+	staged_sha=""
+	staged_sz="0"
+	if verify_staged_image; then
+		staged_bool="true"
+		staged_sha="$STAGED_SHA256"
+		staged_sz="$STAGED_SIZE"
+	fi
+
+	printf '{"ok":true,"repo":"%s","board_name":"%s","rootfs_type":"%s","staged":%s,"staged_sha256":"%s","staged_size":%s,"installed":{"firmware_repo":"%s","firmware_tag":"%s","openwrt_version":"%s","build_date":"%s","build_sha":"%s","target_profile":"%s","rootfs_type":"%s","distrib_id":"%s","distrib_release":"%s","distrib_revision":"%s","distrib_target":"%s","distrib_arch":"%s","distrib_description":"%s"}}\n' \
+		"$(json_escape "$repo")" \
+		"$(json_escape "$board_name")" \
+		"$(json_escape "$rootfs_type")" \
+		"$staged_bool" \
+		"$(json_escape "$staged_sha")" \
+		"$staged_sz" \
+		"$(json_escape "$fw_repo")" \
+		"$(json_escape "$fw_tag")" \
+		"$(json_escape "$fw_owrt")" \
+		"$(json_escape "$fw_date")" \
+		"$(json_escape "$fw_sha")" \
+		"$(json_escape "$fw_profile")" \
+		"$(json_escape "$fw_rootfs")" \
+		"$(json_escape "$dist_id")" \
+		"$(json_escape "$dist_rel")" \
+		"$(json_escape "$dist_rev")" \
+		"$(json_escape "$dist_target")" \
+		"$(json_escape "$dist_arch")" \
+		"$(json_escape "$dist_desc")"
+}
+
+cmd_check_error() {
+	printf '{"ok":false,"compatible":false,"update_available":false,"error":"%s"}\n' \
+		"$(json_escape "$1")"
+}
+
+cmd_check() {
+	repo="$(get_repo)"
+	if ! is_valid_repo "$repo"; then
+		cmd_check_error "Invalid configured repository: ${repo}"
+		return 0
+	fi
+
+	router_board="$(get_board_name)"
+	router_rootfs="$(get_rootfs_type)"
+	installed_tag="$(read_kv_file "$FIRMWARE_RELEASE" "FIRMWARE_TAG")"
+
+	api_tmp="${TMP_DIR}/gh-sysupgrade.api.$$"
+	manifest_tmp="${TMP_DIR}/gh-sysupgrade.manifest.$$"
+	rm -f "$api_tmp" "$manifest_tmp"
+
+	api_url="${API_BASE%/}/repos/${repo}/releases/latest"
+	if ! curl -fsSL --connect-timeout 15 --max-time 30 \
+		-H "Accept: application/vnd.github+json" \
+		-H "User-Agent: luci-app-gh-sysupgrade" \
+		-o "$api_tmp" "$api_url" 2>/dev/null || [ ! -s "$api_tmp" ]; then
+		rm -f "$api_tmp" "$manifest_tmp"
+		cmd_check_error "Failed to fetch latest release from GitHub API (${api_url})"
+		return 0
+	fi
+
+	release_tag="$(jsonfilter -i "$api_tmp" -e '@.tag_name' 2>/dev/null | head -n 1 || true)"
+	release_notes="$(jsonfilter -i "$api_tmp" -e '@.body' 2>/dev/null || true)"
+	manifest_url="$(jsonfilter -i "$api_tmp" -e '@.assets[@.name="release-manifest.json"].browser_download_url' 2>/dev/null | head -n 1 || true)"
+	rm -f "$api_tmp"
+
+	if [ -z "$manifest_url" ]; then
+		cmd_check_error "release-manifest.json asset not found in latest release"
+		return 0
+	fi
+
+	if ! is_allowed_download_url "$manifest_url" "$repo"; then
+		cmd_check_error "Manifest URL is not from an allowlisted GitHub host"
+		return 0
+	fi
+
+	if ! curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 30 \
+		-H "User-Agent: luci-app-gh-sysupgrade" \
+		-o "$manifest_tmp" "$manifest_url" 2>/dev/null || [ ! -s "$manifest_tmp" ]; then
+		rm -f "$manifest_tmp"
+		cmd_check_error "Failed to download release-manifest.json"
+		return 0
+	fi
+
+	m_tag="$(jsonfilter -i "$manifest_tmp" -e '@.tag' 2>/dev/null || true)"
+	[ -n "$m_tag" ] || m_tag="$release_tag"
+	m_owrt="$(jsonfilter -i "$manifest_tmp" -e '@.openwrt_version' 2>/dev/null || true)"
+	m_date="$(jsonfilter -i "$manifest_tmp" -e '@.build_date' 2>/dev/null || true)"
+	m_img_name="$(jsonfilter -i "$manifest_tmp" -e '@.image_name' 2>/dev/null || true)"
+	m_img_url="$(jsonfilter -i "$manifest_tmp" -e '@.image_url' 2>/dev/null || true)"
+	m_img_sha="$(jsonfilter -i "$manifest_tmp" -e '@.image_sha256' 2>/dev/null | awk '{ print tolower($0) }' || true)"
+	m_img_size="$(jsonfilter -i "$manifest_tmp" -e '@.image_size' 2>/dev/null || true)"
+	m_board="$(jsonfilter -i "$manifest_tmp" -e '@.board_name' 2>/dev/null || true)"
+	m_rootfs="$(jsonfilter -i "$manifest_tmp" -e '@.rootfs_type' 2>/dev/null || true)"
+
+	if [ -z "$m_tag" ] || [ -z "$m_img_name" ] || [ -z "$m_img_url" ] || ! is_valid_sha256 "$m_img_sha" || ! is_positive_int "$m_img_size"; then
+		rm -f "$manifest_tmp" "$MANIFEST_CACHE"
+		cmd_check_error "release-manifest.json is missing required fields or contains invalid values"
+		return 0
+	fi
+
+	compat="true"
+	err_msg=""
+
+	if [ -z "$router_board" ] || [ "$m_board" != "$router_board" ]; then
+		compat="false"
+		err_msg="Incompatible board: manifest is for '${m_board}', router is '${router_board}'"
+	fi
+
+	if [ -z "$router_rootfs" ] || [ "$m_rootfs" != "$router_rootfs" ]; then
+		compat="false"
+		rootfs_err="Incompatible rootfs: manifest is for '${m_rootfs}', router is '${router_rootfs}'"
+		if [ -n "$err_msg" ]; then
+			err_msg="${err_msg}; ${rootfs_err}"
+		else
+			err_msg="$rootfs_err"
+		fi
+	fi
+
+	if ! is_allowed_download_url "$m_img_url" "$repo"; then
+		compat="false"
+		url_err="Image URL is not from an allowlisted GitHub host"
+		if [ -n "$err_msg" ]; then
+			err_msg="${err_msg}; ${url_err}"
+		else
+			err_msg="$url_err"
+		fi
+	fi
+
+	ok_bool="true"
+	update_avail="false"
+	if [ "$compat" = "true" ]; then
+		mv -f "$manifest_tmp" "$MANIFEST_CACHE"
+		if [ "$m_tag" != "$installed_tag" ]; then
+			update_avail="true"
+		fi
+	else
+		ok_bool="false"
+		rm -f "$manifest_tmp" "$MANIFEST_CACHE"
+	fi
+
+	printf '{"ok":%s,"compatible":%s,"update_available":%s,"repo":"%s","installed_tag":"%s","latest_tag":"%s","openwrt_version":"%s","build_date":"%s","image_name":"%s","image_url":"%s","image_sha256":"%s","image_size":%s,"board_name":"%s","rootfs_type":"%s","manifest_board_name":"%s","manifest_rootfs_type":"%s","release_notes":"%s","error":"%s"}\n' \
+		"$ok_bool" \
+		"$compat" \
+		"$update_avail" \
+		"$(json_escape "$repo")" \
+		"$(json_escape "$installed_tag")" \
+		"$(json_escape "$m_tag")" \
+		"$(json_escape "$m_owrt")" \
+		"$(json_escape "$m_date")" \
+		"$(json_escape "$m_img_name")" \
+		"$(json_escape "$m_img_url")" \
+		"$(json_escape "$m_img_sha")" \
+		"$m_img_size" \
+		"$(json_escape "$router_board")" \
+		"$(json_escape "$router_rootfs")" \
+		"$(json_escape "$m_board")" \
+		"$(json_escape "$m_rootfs")" \
+		"$(json_escape "$release_notes")" \
+		"$(json_escape "$err_msg")"
+}
+
+LOCK_OWNED=0
+
+release_lock() {
+	if [ "$LOCK_OWNED" -eq 1 ]; then
+		rmdir "$LOCK_DIR" 2>/dev/null || rm -rf "$LOCK_DIR" 2>/dev/null || true
+		LOCK_OWNED=0
+	fi
+}
+
+acquire_lock() {
+	if mkdir "$LOCK_DIR" 2>/dev/null; then
+		LOCK_OWNED=1
+		trap 'release_lock' EXIT INT TERM HUP
+		return 0
+	fi
+	return 1
+}
+
+download_fail() {
+	rm -f "$IMAGE_FILE" "$VERIFIED_FILE"
+	release_lock
+	printf '{"ok":false,"verified":false,"error":"%s"}\n' "$(json_escape "$1")"
+	return 0
+}
+
+cmd_download() {
+	input_tmp="${TMP_DIR}/gh-sysupgrade.req.$$"
+	cat > "$input_tmp"
+
+	req_url=""
+	req_sha=""
+	req_size=""
+	if [ -s "$input_tmp" ]; then
+		req_url="$(jsonfilter -i "$input_tmp" -e '@.url' 2>/dev/null || true)"
+		req_sha="$(jsonfilter -i "$input_tmp" -e '@.sha256' 2>/dev/null | awk '{ print tolower($0) }' || true)"
+		req_size="$(jsonfilter -i "$input_tmp" -e '@.size' 2>/dev/null || true)"
+	fi
+	rm -f "$input_tmp"
+
+	if [ -f "$MANIFEST_CACHE" ]; then
+		[ -n "$req_url" ] || req_url="$(jsonfilter -i "$MANIFEST_CACHE" -e '@.image_url' 2>/dev/null || true)"
+		[ -n "$req_sha" ] || req_sha="$(jsonfilter -i "$MANIFEST_CACHE" -e '@.image_sha256' 2>/dev/null | awk '{ print tolower($0) }' || true)"
+		[ -n "$req_size" ] || req_size="$(jsonfilter -i "$MANIFEST_CACHE" -e '@.image_size' 2>/dev/null || true)"
+	fi
+
+	repo="$(get_repo)"
+	if ! is_valid_repo "$repo"; then
+		printf '{"ok":false,"verified":false,"error":"%s"}\n' "$(json_escape "Invalid configured repository: ${repo}")"
+		return 0
+	fi
+
+	if [ -z "$req_url" ] || ! is_allowed_download_url "$req_url" "$repo"; then
+		printf '{"ok":false,"verified":false,"error":"%s"}\n' "$(json_escape "Download URL is not from an allowlisted GitHub host")"
+		return 0
+	fi
+
+	if ! is_valid_sha256 "$req_sha"; then
+		printf '{"ok":false,"verified":false,"error":"%s"}\n' "$(json_escape "Invalid or missing expected SHA256 checksum")"
+		return 0
+	fi
+
+	if ! is_positive_int "$req_size"; then
+		printf '{"ok":false,"verified":false,"error":"%s"}\n' "$(json_escape "Invalid or missing image size")"
+		return 0
+	fi
+
+	if ! acquire_lock; then
+		printf '{"ok":false,"verified":false,"error":"%s"}\n' "$(json_escape "Another download or upgrade operation is already in progress")"
+		return 0
+	fi
+
+	avail_kb="$(df -k "$TMP_DIR" 2>/dev/null | awk 'NR > 1 && NF >= 4 { a = $(NF - 2) } END { print a }')"
+	if ! printf '%s\n' "$avail_kb" | awk 'NR == 1 && /^[0-9]+$/ { ok = 1 } NR > 1 { ok = 0 } END { exit (ok ? 0 : 1) }'; then
+		download_fail "Unable to determine free space in ${TMP_DIR}"
+		return 0
+	fi
+
+	if ! awk -v avail_kb="$avail_kb" -v size="$req_size" 'BEGIN { exit !((avail_kb * 1024) >= (2 * size + 33554432)) }'; then
+		req_bytes="$(awk -v size="$req_size" 'BEGIN { printf "%.0f", (2 * size + 33554432) }')"
+		avail_bytes="$(awk -v avail_kb="$avail_kb" 'BEGIN { printf "%.0f", (avail_kb * 1024) }')"
+		download_fail "Insufficient free space in ${TMP_DIR}: need at least ${req_bytes} bytes, available ${avail_bytes} bytes"
+		return 0
+	fi
+
+	rm -f "$IMAGE_FILE" "$VERIFIED_FILE"
+
+	if ! curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 600 \
+		-H "User-Agent: luci-app-gh-sysupgrade" \
+		-o "$IMAGE_FILE" "$req_url" 2>/dev/null || [ ! -s "$IMAGE_FILE" ]; then
+		download_fail "Failed to download firmware image"
+		return 0
+	fi
+
+	actual_sha="$(sha256sum "$IMAGE_FILE" 2>/dev/null | awk '{ print tolower($1); exit }')"
+	if [ -z "$actual_sha" ] || [ "$actual_sha" != "$req_sha" ]; then
+		download_fail "SHA256 checksum mismatch (expected ${req_sha}, got ${actual_sha:-none})"
+		return 0
+	fi
+
+	su_out=""
+	if ! su_out="$(sysupgrade -T "$IMAGE_FILE" 2>&1)"; then
+		download_fail "sysupgrade -T validation failed: ${su_out}"
+		return 0
+	fi
+
+	marker_tmp="${VERIFIED_FILE}.tmp.$$"
+	printf '%s\n' "$actual_sha" > "$marker_tmp"
+	mv -f "$marker_tmp" "$VERIFIED_FILE"
+
+	actual_size="$(wc -c < "$IMAGE_FILE" | awk '{ print $1 + 0 }')"
+	release_lock
+
+	printf '{"ok":true,"verified":true,"path":"%s","sha256":"%s","size":%s}\n' \
+		"$(json_escape "$IMAGE_FILE")" \
+		"$(json_escape "$actual_sha")" \
+		"$actual_size"
+}
+
+cmd_flash() {
+	input_tmp="${TMP_DIR}/gh-sysupgrade.req.$$"
+	cat > "$input_tmp"
+
+	keep_raw=""
+	if [ -s "$input_tmp" ]; then
+		keep_raw="$(jsonfilter -i "$input_tmp" -e '@.keep_settings' 2>/dev/null | head -n 1 || true)"
+	fi
+	rm -f "$input_tmp"
+
+	keep_settings="true"
+	case "$keep_raw" in
+		false|FALSE|0)
+			keep_settings="false"
+			;;
+	esac
+
+	if ! acquire_lock; then
+		printf '{"ok":false,"started":false,"error":"%s"}\n' \
+			"$(json_escape "Another download or upgrade operation is already in progress")"
+		return 0
+	fi
+
+	if ! verify_staged_image; then
+		release_lock
+		printf '{"ok":false,"started":false,"error":"%s"}\n' \
+			"$(json_escape "Staged firmware image is missing or failed integrity verification")"
+		return 0
+	fi
+
+	delay="$FLASH_DELAY"
+	if ! printf '%s\n' "$delay" | awk 'NR == 1 && /^[0-9]+$/ { ok = 1 } NR > 1 { ok = 0 } END { exit (ok ? 0 : 1) }'; then
+		delay="2"
+	fi
+
+	if command -v nohup >/dev/null 2>&1; then
+		if [ "$keep_settings" = "false" ]; then
+			nohup sh -c 'sleep "$1"; exec sysupgrade -n "$2"' _ "$delay" "$IMAGE_FILE" </dev/null >/dev/null 2>&1 &
+		else
+			nohup sh -c 'sleep "$1"; exec sysupgrade "$2"' _ "$delay" "$IMAGE_FILE" </dev/null >/dev/null 2>&1 &
+		fi
+	else
+		if [ "$keep_settings" = "false" ]; then
+			sh -c 'trap "" HUP; sleep "$1"; exec sysupgrade -n "$2"' _ "$delay" "$IMAGE_FILE" </dev/null >/dev/null 2>&1 &
+		else
+			sh -c 'trap "" HUP; sleep "$1"; exec sysupgrade "$2"' _ "$delay" "$IMAGE_FILE" </dev/null >/dev/null 2>&1 &
+		fi
+	fi
+
+	release_lock
+	printf '{"ok":true,"started":true,"keep_settings":%s}\n' "$keep_settings"
+}
+
+case "${1:-}" in
+	list)
+		cmd_list
+		;;
+	call)
+		case "${2:-}" in
+			status)
+				cmd_status
+				;;
+			check)
+				cmd_check
+				;;
+			download)
+				cmd_download
+				;;
+			flash)
+				cmd_flash
+				;;
+			*)
+				printf '{"ok":false,"error":"Unknown method: %s"}\n' "$(json_escape "${2:-}")"
+				exit 1
+				;;
+		esac
+		;;
+	*)
+		printf '{"ok":false,"error":"Usage: %s {list|call <method>}"}\n' "$(json_escape "$0")"
+		exit 1
+		;;
+esac
